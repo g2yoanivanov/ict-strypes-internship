@@ -1,9 +1,19 @@
 # Celery Setup and Usage
 ---
-## 1. The One-Time Setup Cycle
-**1.** Install core packages (*celery* and *redis*) and export them to ```requirements.txt``` file.
 
-**2.** Add the message broker (*Redis*) and a worker service to ```docker-compose.yml``` file alongside the Django service.
+## Table of Contents
+
+- [1. The One-Time Setup Cycle](#1-the-one-time-setup-cycle)
+- [2. The Development & Runtime Cycle](#2-the-development--runtime-cycle)
+- [3. Operations and Monitoring](#3-operations-and-monitoring)
+- [Sources](#sources)
+
+---
+
+## 1. The One-Time Setup Cycle
+**1. Install core packages** (*celery* and *redis*) and export them to ```requirements.txt``` file.
+
+**2. Add the message broker** (*Redis*) and a worker service to ```docker-compose.yml``` file alongside the Django service.
 * *command:* ```celery [GLOBAL OPTIONS] worker [WORKER OPTIONS]```
 
 | Flag | Long Form | Placement | Description | Example |
@@ -19,7 +29,7 @@
 | -O | &#8209;&#8209;optimization | Worker | Applies an optimization profile. -O fair prevents a worker from hoarding long-running tasks when multiple workers are idle | worker -O fair
 | -n | --hostname | Worker | Sets a custom node name (%h expands to hostname, %n to name). Required when running multiple worker containers so Flower and logs tell them apart | worker -n emails@%h |
 
-**3.** Configure Celery settings in ```dcelery/settings.py``` (with the ```CELERY_``` prefix) or in a dedicated config module. At minimum: 
+**3. Configure Celery settings** in ```project_name/settings.py``` (with the ```CELERY_``` prefix) or in a dedicated config module. At minimum: 
 ```python 
 CELERY_BROKER_URL = "redis://redis:6379/0"
 ``` 
@@ -30,9 +40,9 @@ CELERY_RESULT_BACKEND = "redis://redis:6379/0"
  * ```CELERY_BROKER_URL``` and ```CELERY_RESULT_BACKEND``` point Celery to the two storage systems that handle task delivery (inbox) and task outcomes (outbox). 
     * The message broker is the intermediary between the Django web container (the producer) and the Celery worker container (the consumer). Django does not talk directly to Celery. Instead, Django formats that call into a JSON message and pushes it into a queue inside the broker. The Celery worker continuously listens to the queue, pops the message off, and runs the Python function. If the Celery worker is busy or restarting, the broker holds the queued messages safely until a worker is free to process them.
     * By default, Celery tasks are fire-and-forget: once a worker finishes running a function, its return value is discarded unless a result backend is configured. When ```CELERY_RESULT_BACKEND``` is set, the worker writes the task's lifecycle status and return value (or Python traceback if it raised an exception) keyed by the task's UUID (```task_id```). 
-    * *(Optional)*: ```CELERY_RESULT_EXPIRES=x``` - expire stored results after ```x``` seconds so that the broker's RAM does not fill up.
+    * *(Optional)*: ```CELERY_RESULT_EXPIRES=x``` - expire stored results after ```x``` seconds. It sets the TTL (default: `86400 seconds / 24 hours`) for stored task metadata and return values (`celery-task-meta-<task_id>`) written to `CELERY_RESULT_BACKEND`
 
-**4.** Create ```project_name/celery.py```
+**4. Create ```project_name/celery.py```**
 * This file is central entry point for the Celery application. 
 * **Core Initialization & Configuration Loading**
     * Set default Django settings module for the celery CLI
@@ -178,18 +188,34 @@ app.conf.beat_schedule = {
 > 4. Seamless `beat_schedule` integration:
 > * Plugs directly into the "schedule" key of `CELERY_BEAT_SCHEDULE` / `app.conf.beat_schedule` alongside `"task"`, `"args"`, `"kwargs"`, and `"options"`
 
-**5.** Expose the app in `project_name/__init__.py` 
+**5. Expose the app in `project_name/__init__.py`**
 ```python
 #project_name/__init__.py
 from .celery import app as celery_app
 ``` 
 so Django loads the Celery instance on boot and binds `@shared_task` decorators to it 
 
-**6.** Build and start the containers 
+**6. Build and start the containers**
 ```
 docker-compose up -d --build
 ```
 and confirm the worker banner prints `celery@... ready`. with the registered tasks (if any) listed under `[tasks]`.
+
+**7. Security of Broker & Backend URLs**
+Anyone who can connect to the broker can inject arbitrary tasks or read sensitive payloads (tokens, PII, user data). To prevent such events it is good practice to:
+* *Never hardcode credentials*: Read `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND` exclusively from environment variables or a secrets manager (never commit passwords in `settings.py` or `docker-compose.yml`)
+* *Authenticate & isolate the broker*: Configure Redis authentication (requirepass or Redis ACLs with least-privilege users) and keep Redis on a private Docker network
+* *Encrypt traffic in transit*: Use TLS schemes (`rediss://:password@host:6380/0?ssl_cert_reqs=required` or `amqps://...`) whenever workers and brokers communicate across hosts or cloud networks. 
+Standard `redis://` and `amqp://` send everything—including the broker password and task arguments (user emails, tokens, or sensitive payloads) - as readable plain text over the network.
+Adding the extra 's' (`rediss://` or `amqps://`) wraps the connection in TLS encryption (the same security used by HTTPS)
+* *Lock down serialization*: Explicitly set `CELERY_TASK_SERIALIZER = "json"` and `CELERY_ACCEPT_CONTENT = ["json"]`. Never accept pickle - compromised broker access with pickle enabled leads directly to Remote Code Execution (RCE) on your workers
+
+> #Note
+> `pickle` is Python's native format that can serialize almost any Python object—custom classes, functions, datetime objects, and nested structures—into a binary byte stream and reconstruct the exact Python object in the worker. 
+>Unlike JSON, which is purely passive text data, a pickle payload is effectively a miniature program (a sequence of bytecode instructions for Python's pickle virtual machine).
+>When a Celery worker calls `pickle.loads()` on an incoming Redis message, Python executes the instructions embedded inside that byte stream to rebuild the object—including importing Python modules and calling functions (such as `os.system`) before your task function even starts running
+
+* *Protect Flower*: Always place Flower behind `--basic_auth` (or an internal VPN/reverse proxy with OAuth) and never expose port `5555` to the public internet, since Flower displays task arguments and allows revoking or terminating tasks
 
 ---
 
@@ -210,6 +236,23 @@ Create `tasks.py` inside an app listed in `INSTALLED_APPS`, decorate the functio
 > | Binding | Tightly coupled to one specific `app` instance | Decoupled - binds lazily to whichever `Celery` instance is active |
 > | Circular Import Risk | High inside Django apps (`orders/tasks.py` imports `project_name.celery.app` while `celery.py` runs `autodiscover_tasks()`) | None - only imports `from celery import shared_task` |
 > | Best Use Cases | - Diagnostic tasks inside `project_name/celery.py` itself (`debug_task`) <br> - Standalone Python scripts without Django <br> - Projects running multiple separate Celery apps in the same codebase | - All standard Django app tasks (`app/tasks.py`) <br> - Reusable third-party Django packages |
+
+* *Acknowledgment Behavior*: Acknowledgment ("ack") is the signal a worker sends to the broker confirming a message can be deleted from the queue
+
+| Setting | When Ack Happens | Behavior on Worker Crash |
+| :---: | :---: | :---: |
+|(Default) <br> `acks_late=False`| Immediately on pickup, before the task code runs | Task is permanently lost (broker already deleted it) |
+| `acks_late = True` | After the task finishes executing | If the broker connection drops mid-task, the broker re-delivers the task to another worker |
+| `task_reject_on_worker_lost = True` | Used alongside `acks_late = True` | Re-queues the task if a child worker process is killed unexpectedly (e.g., Linux OOM `SIGKILL`) while the parent worker stays alive |
+
+Exceptions still acknowledge the task. With `acks_late = True`, if your task raises an unhandled Python exception, Celery marks the task `FAILURE` and still acknowledges it. Late ack protects against infrastructure crashes—not code exceptions (retries handle exceptions)
+
+* *Task Reties*: Celery offeres two ways to retry failed tasks:
+    * `autoretry_for` - Best for standard transient errors where every matching exception follows the same backoff rule (e.g., `autoretry_for=(requests.Timeout, requests.ConnectionError)`)
+    * `self.retry()` - Requires `bind=True`. Use this when retry decisions depend on inspecting the exception or response (for example, honoring an HTTP `429` Retry-After header or retrying HTTP `5xx` while failing fast on `4xx`)
+
+>#Note
+>Passing `bind=True` to `@shared_task` or `@app.task` injects the Celery `Task` instance itself as the first argument (`self`) of your function. This gives your task direct access to execution metadata (like `self.request.id` and `self.request.retries`) as well as control methods such as `self.retry()` and `self.update_state()`.
 
 **2. Restart the worker container**
 Because Celery workers do not auto-reload Python files by default, restart the worker whenever you create or edit `tasks.py`:
@@ -294,10 +337,48 @@ Prevent slow background jobs (PDF exports, video processing, CSV imports) from b
 ```yml
 worker_fast:
   build: .
-  command: celery -A dcelery worker -l info -E -Q high_prio,default -n fast@%h -c 4
+  command: celery -A app_name worker -l info -E -Q high_prio,default -n fast@%h -c 4
 
 worker_slow:
   build: .
-  command: celery -A dcelery worker -l info -E -O fair -Q reports -n slow@%h -c 2
+  command: celery -A app_name worker -l info -E -O fair -Q reports -n slow@%h -c 2
 ```
 * Prevent task hoarding (-O fair): By default, workers prefetch multiple tasks per child process (worker_prefetch_multiplier = 4). Passing -O fair assigns tasks one at a time as child processes finish
+
+**4. Monitoring Failures & Retries**
+Relying solely on container logs means failures go unnoticed until users complain. There are tools that could be layerd to help this problem:
+* *Error tracking (Sentry)*: Enabling `sentry_sdk.integrations.celery.CeleryIntegration()` to automatically report unhandled exceptions, stack traces, task IDs, arguments, and Beat check-ins (missed cron alerts).
+
+> #Note
+>
+>Sentry is an application monitoring and error-tracking platform (available as a hosted cloud service or self-hosted via Docker) that catches crashes, performance bottlenecks, and silent background failures before users report them. sentry-sdk is the official Python library installed inside your Django and Celery containers that sends events to Sentry over HTTPS using a project DSN (Data Source Name - a unique URL telling sentry-sdk which server and project should receive captured error events).
+>Key features:
+> * Automatic error tracking & context:
+>   * Calling `sentry_sdk.init(dsn=...)` early on startup (e.g., in `settings.py`) captures unhandled exceptions and groups identical errors into deduplicated issues
+>   * Records full stack traces with local variables, HTTP request headers/URLs, affected users (when enabled), and breadcrumbs leading up to the crash
+>   * Hooks into Python's logging module (recording INFO logs as breadcrumbs and sending ERROR logs as events by default)
+> * Django & Celery integration:
+>   * Auto-instruments Django views, middleware, ORM queries, signals, and templates alongside Celery workers when those packages are installed
+>   * Propagates distributed traces (`propagate_traces=True` by default) from Django requests into the Celery tasks they trigger, linking worker failures back to the originating request
+>   * Supports Celery Beat cron monitoring (when configured) to alert if a scheduled job crashes, runs too long, or misses its expected start time
+>* Performance tracing, profiling, & manual APIs:
+>   * Measures slow API endpoints, slow SQL queries, transaction spans, and function-level CPU flame graphs
+>   * Provides `sentry_sdk.capture_exception()` for handled try/except blocks, `sentry_sdk.logger` for structured logs
+>* Role alongside Flower:
+>   * Flower handles live Celery operations (active workers, queue depths, revoking tasks); Sentry handles persistent error history, root-cause debugging, and alerting across both Django and Celery
+
+* *Celery signals*: automatic event hooks - just like Django signals. Whenever something important happens to a task, Celery broadcasts an event, and a small function could be attached in `project_name/celery.py` to react to it automatically across all tasks (without copying logging or alert code into every `@shared_task`)
+
+| Signal | When it fires |
+| :---: | :---: |
+| `tast_retry` | A task hit an error and scheduled a retry |
+| `task_failure` | A task crashed permanently (ran out of retries or hit a non-retryable error) |
+| `task_revoked` | A task was cancelled or terminated before finishing |
+
+---
+
+## Sources
+
+* CELERY: [docs.celeryq.dev](https://docs.celeryq.dev/)
+* SENTRY: [docs.sentry.io](https://docs.sentry.io/)
+* PICKLE: [pickle docs](https://docs.python.org/3/library/pickle.html)
