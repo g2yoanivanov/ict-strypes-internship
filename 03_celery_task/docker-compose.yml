@@ -1,0 +1,85 @@
+services:
+  redis:
+    image: redis:7.0.11-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+  django:
+    container_name: django
+    build:
+      context: ./e_com
+    command: python manage.py runserver 0.0.0.0:8000
+    volumes:
+      - ./e_com:/usr/src/app/
+    ports:
+      - 8001:8000
+    env_file:
+      - .env
+    depends_on:
+      - redis
+
+  celery_orders:
+    build:
+      context: ./e_com
+    command: celery -A e_com worker -l INFO -Q orders --concurrency=4
+    volumes:
+      - ./e_com:/usr/src/app/
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - django
+
+  celery_emails:
+    build:
+      context: ./e_com
+    command: celery -A e_com worker -l INFO -Q emails --concurrency=2
+    volumes:
+      - ./e_com:/usr/src/app/
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - django
+
+  celery_reports:
+    build:
+      context: ./e_com
+    command: celery -A e_com worker -l INFO -Q celery,reports --concurrency=1
+    volumes:
+      - ./e_com:/usr/src/app/
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - django
+
+  celery_beat:
+    build:
+      context: ./e_com
+    command: celery -A e_com beat -l INFO -s /var/run/celery/celerybeat-schedule
+    volumes:
+      - ./e_com:/usr/src/app/
+      - celery_beat_data:/var/run/celery
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - django
+
+  flower:
+    image: mher/flower
+    ports:
+      - 5555:5555
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - celery_orders
+      - celery_emails
+      - celery_reports
+
+volumes:
+  redis_data:
+  celery_beat_data:
