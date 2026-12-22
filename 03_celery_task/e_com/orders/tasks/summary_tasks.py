@@ -38,7 +38,7 @@ def generate_daily_sales_summary_task(self, target_date_str = None):
 
     summary, _ = SalesSummary.objects.update_or_create(
         date=target_date,
-        default={
+        defaults={
             "total_orders": metrics["total_orders"],
             "total_revenue": metrics["total_revenue"]
         }

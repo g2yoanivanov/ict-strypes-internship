@@ -10,7 +10,7 @@ from .base import BaseOrderTask
 logger = logging.getLogger(__name__)
 
 
-class OrderProccessingTask(BaseOrderTask):
+class OrderProcessingTask(BaseOrderTask):
     """
     
     """
@@ -19,9 +19,12 @@ class OrderProccessingTask(BaseOrderTask):
         order_id = kwargs.get("order_id") or (args[0] if args else None)
         if order_id:
             Order.objects.filter(id=order_id).update(status=Order.Status.FAILED)
+            logger.error(
+                f"Order {order_id} marked FAILED after exhausted retries"
+            )
 
 
-@shared_task(base=OrderProccessingTask, bind=True)
+@shared_task(base=OrderProcessingTask, bind=True)
 def process_order_task(self, order_id, simulate_failure=False):
     order = Order.objects.get(id=order_id)
 
@@ -30,30 +33,68 @@ def process_order_task(self, order_id, simulate_failure=False):
             f"Order {order.id} already completed; skipping duplicate run"
         )
 
-    order.status = Order.Status.PROCESSING
-    order.save(update_fields=["status", "updated_at"])
+        return {
+            "order_id": order.id,
+            "customer_email": order.customer_email,
+            "total_amount": str(order.total_amount),
+            "status": order.status,
+            "skipped": True,
+            "reason": "Order already completed",
+        }
 
-    # Simulating payment capture and inventory allocation
+    if order.status == Order.Status.PENDING:
+        claimed = Order.objects.filter(
+            id=order.id,
+            status=Order.Status.PENDING,
+        ).update(status=Order.Status.PROCESSING)
+
+        if claimed == 0:
+            order.refresh_from_db()
+            logger.info(
+                "Skipping concurrent duplicate order processing | order_id=%s current_status=%s",
+                order.id,
+                order.status,
+            )
+            return {
+                "order_id": order.id,
+                "status": order.status,
+                "skipped": True,
+                "reason": "Order already claimed or processed",
+            }
+        order.status = Order.Status.PROCESSING
+
+    logger.info(
+        "Processing order | order_id=%s status=%s attempt=%d/%d",
+        order.id,
+        order.status,
+        self.request.retries + 1,
+        self.max_retries + 1,
+    )
+
+    # Simulated worker-side processing delay (decoupled from HTTP request)
     time.sleep(5)
 
-    # Simulating failure
-    if simulate_failure and self.request.retries < 2:
-        raise ConnectionError(
-            f"Simulated payment failed for Order {order.id}"
-        )
+    # Simulated transient failure (recovers on 3rd attempt) or exhausted failure ("exhaust")
+    if simulate_failure == "exhaust" or (simulate_failure is True and self.request.retries < 2):
+        raise ConnectionError(f"Simulated payment gateway timeout for Order {order.id}")
 
     order.status = Order.Status.COMPLETED
     order.save(update_fields=["status", "updated_at"])
 
+    logger.info(f"Order {order.id} completed; total amount: {order.total_amount}")
+
     return {
         "order_id": order.id,
+        "customer_email": order.customer_email,
+        "total_amount": str(order.total_amount),
         "status": order.status,
-        "total_amount": str(order.total_amount)
+        "attempts": self.request.retries + 1,
+        "skipped": False,
     }
 
 @shared_task(base=BaseOrderTask, bind=True)
 def send_order_confirmation_task(self, order_id):
-    order = Order.objects.get(order_id)
+    order = Order.objects.get(id=order_id)
 
     # Simulate SMTP delay
     time.sleep(2)

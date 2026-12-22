@@ -19,6 +19,13 @@ app.conf.update(
     task_reject_on_worker_lost=True,
     broker_connection_retry_on_startup=True,
 
+    task_default_queue='celery',
+    task_routes={
+        "orders.tasks.order_tasks.process_order_task": {"queue": "orders"},
+        "orders.tasks.order_tasks.send_order_confirmation_task": {"queue": "emails"},
+        "orders.tasks.summary_tasks.generate_daily_sales_summary_task": {"queue": "reports"},
+    },
+
     beat_schedule={
         "generate-daily-sales-summary-every-minute": {
             "task": "orders.tasks.summary_tasks.generate_daily_sales_summary_task",
@@ -28,11 +35,7 @@ app.conf.update(
     },
 )
 
-task_routes={
-    "orders.tasks.order_tasks.process_order_task": {"queue": "orders"},
-    "orders.tasks.order_tasks.send_order_confirmation_task": {"queue": "emails"},
-    "orders.tasks.summary_tasks.generate_daily_sales_summary_task": {"queue": "reports"},
-},
+
 
 
 app.autodiscover_tasks()

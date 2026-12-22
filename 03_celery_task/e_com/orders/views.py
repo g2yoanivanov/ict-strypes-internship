@@ -1,10 +1,15 @@
 import json
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from celery.result import AsyncResult
 from django.db import transaction
 from django.http import JsonResponse
+
+from django.utils.decorators import method_decorator
 from django.shortcuts import get_object_or_404
+
+from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
@@ -122,32 +127,49 @@ def task_status(request, task_id: str):
     return JsonResponse(data)
 
 
-@csrf_exempt
-@require_http_methods(["GET", "POST"])
-def sales_summary(request):
-    if request.method == "POST":
-        try:
-            payload = json.loads(request.body) if request.body else {}
-        except json.JSONDecodeError:
-            return JsonResponse({"error": "Invalid JSON body."}, status=400)
+@method_decorator(csrf_exempt, name="dispatch")
+class SalesSummaryView(View):
+    def get(self, request):
+        summaries = list(
+            SalesSummary.objects.order_by("-date").values(
+                "date", "total_orders", "total_revenue", "updated_at"
+            )
+        )
+        return JsonResponse({"summaries": summaries}, status=200)
+
+    def post(self, request):
+        if request.body:
+            try:
+                payload = json.loads(request.body)
+            except json.JSONDecodeError:
+                return JsonResponse({"error": "Invalid JSON payload."}, status=400)
+        else:
+            payload = {}
+
+        if not isinstance(payload, dict):
+            return JsonResponse({"error": "JSON body must be an object."}, status=400)
 
         target_date = payload.get("date")
+        if target_date is not None:
+            if not isinstance(target_date, str):
+                return JsonResponse(
+                    {"error": "Invalid 'date'. Expected ISO format YYYY-MM-DD."},
+                    status=400,
+                )
+            try:
+                date.fromisoformat(target_date)
+            except ValueError:
+                return JsonResponse(
+                    {"error": f"Invalid date '{target_date}'. Expected ISO format YYYY-MM-DD."},
+                    status=400,
+                )
+
         task = generate_daily_sales_summary_task.delay(target_date)
         return JsonResponse(
             {
                 "message": "Daily sales summary generation queued.",
                 "task_id": task.id,
+                "target_date": target_date,
             },
             status=202,
         )
-
-    summaries = [
-        {
-            "date": item.date.isoformat(),
-            "total_orders": item.total_orders,
-            "total_revenue": str(item.total_revenue),
-            "updated_at": item.updated_at.isoformat(),
-        }
-        for item in SalesSummary.objects.all()[:30]
-    ]
-    return JsonResponse({"summaries": summaries})
